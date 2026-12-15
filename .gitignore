@@ -1,0 +1,22 @@
+# Пользовательские данные и секреты
+config.json
+launcher/
+versions/
+backups/
+saves/
+logs/
+crash-reports/
+
+# Сборка и артефакты
+build/
+dist/
+__pycache__/
+*.pyc
+*.pyo
+*.spec
+*.exe
+
+# Тесты и временные файлы
+.pytest_cache/
+*.log
+*.tmp
