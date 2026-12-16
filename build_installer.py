@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 APP_EXE_NAME = "MC Launcher.exe"
 
 # Файлы, которые попадают в установленную версию и в релизный ZIP.
