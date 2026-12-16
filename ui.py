@@ -10,8 +10,8 @@ import webbrowser
 from tkinter import ttk
 
 THEMES = {
-    "millida": {
-        "label": "Millida", "dark": True,
+    "mc": {
+        "label": "MC", "dark": True,
         "BG": "#0d0f10", "SIDEBAR": "#090b0c", "CARD": "#171a1c",
         "CARD_HOVER": "#1e2225", "CARD_SOFT": "#131618",
         "BORDER": "#282d2f", "FG": "#f1f4f2", "MUTED": "#98a29c",
@@ -107,7 +107,7 @@ THEMES = {
         "HERO_MOON": "#f2f6ff",
     },
 }
-DEFAULT_THEME = "millida"
+DEFAULT_THEME = "mc"
 COLOR_KEYS = ("BG", "SIDEBAR", "CARD", "CARD_HOVER", "CARD_SOFT",
               "BORDER", "FG", "MUTED", "ACCENT", "ACCENT_HOVER",
               "ON_ACCENT", "SUCCESS", "DANGER", "DISABLED_FILL",
@@ -123,6 +123,8 @@ FONT = "Segoe UI"
 def set_theme(name: str) -> str:
     """Переключает палитру; виджеты читают цвета при создании."""
     global CURRENT_THEME, IS_DARK
+    if name == "millida":  # старое имя темы в config.json
+        name = "mc"
     palette = THEMES.get(name) or THEMES[DEFAULT_THEME]
     CURRENT_THEME = name if name in THEMES else DEFAULT_THEME
     IS_DARK = bool(palette.get("dark", True))
@@ -494,7 +496,7 @@ class SideButton(tk.Frame):
 
 
 class NavButton(tk.Canvas):
-    """Пункт бокового меню в стиле Millida: значок в квадрате и подпись."""
+    """Пункт бокового меню в стиле MC: значок в квадрате и подпись."""
 
     def __init__(self, master, glyph, label, command=None, bg=None,
                  height=42):
