@@ -7,6 +7,7 @@ Ver 1.0 — оффлайн-аккаунт, ванильные версии.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -14,6 +15,8 @@ import re
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -29,6 +32,8 @@ QUILT_META_URL = "https://meta.quiltmc.org/v3"
 FORGE_MAVEN_URL = "https://maven.minecraftforge.net/net/minecraftforge/forge"
 NEOFORGE_MAVEN_URL = "https://maven.neoforged.net/releases/net/neoforged"
 USER_AGENT = "MinimalLauncher/1.0"
+DOWNLOAD_RETRIES = 5
+RETRYABLE_HTTP = {408, 425, 429, 500, 502, 503, 504}
 
 LOADER_NAMES = {
     "vanilla": "Vanilla",
@@ -55,44 +60,129 @@ def _log_noop(_msg: str) -> None:
     pass
 
 
+def _retryable_error(exc: Exception) -> bool:
+    """Сетевые обрывы и временные ошибки сервера имеет смысл повторять."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRYABLE_HTTP
+    if isinstance(exc, (urllib.error.URLError, OSError, TimeoutError,
+                        ConnectionError, http.client.HTTPException)):
+        return True
+    return False
+
+
 def http_json(url: str) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    last: Optional[Exception] = None
+    for attempt in range(1, DOWNLOAD_RETRIES + 1):
+        req = urllib.request.Request(
+            url, headers={"User-Agent": USER_AGENT, "Connection": "close"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if not _retryable_error(exc) or attempt == DOWNLOAD_RETRIES:
+                break
+            time.sleep(min(0.8 * attempt, 4.0))
+    raise LauncherError("Не удалось загрузить данные с сервера: %s" % last)
 
 
 def download_file(url: str, dest: Path, size: Optional[int] = None,
-                  sha1: Optional[str] = None) -> None:
-    """Скачивает файл атомарно (через .part), проверяет размер/sha1 если заданы."""
+                  sha1: Optional[str] = None,
+                  retries: int = DOWNLOAD_RETRIES) -> None:
+    """Скачивает файл атомарно (через .part), проверяет размер/sha1 если заданы.
+
+    Обрыв соединения (WinError 10054 и подобные), таймаут или неполная
+    загрузка не считаются фатальными: файл докачивается с места обрыва
+    (HTTP Range), всего до ``retries`` попыток. Это важно для больших
+    jar-файлов и ассетов на нестабильных каналах.
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as fh:
-            while True:
-                chunk = resp.read(262144)
-                if not chunk:
-                    break
-                fh.write(chunk)
-        if size is not None and tmp.stat().st_size != size:
-            raise LauncherError(
-                "Размер файла не совпал: %s (ожидалось %d, получено %d)"
-                % (dest.name, size, tmp.stat().st_size)
-            )
-        if sha1:
-            h = hashlib.sha1()
-            with open(tmp, "rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-            if h.hexdigest() != sha1:
-                raise LauncherError("Контрольная сумма не совпала: %s" % dest.name)
-        os.replace(str(tmp), str(dest))
-    finally:
-        if tmp.exists():
+    last: Optional[Exception] = None
+
+    for attempt in range(1, retries + 1):
+        offset = tmp.stat().st_size if tmp.exists() else 0
+        if size is not None and offset > size:
             try:
                 tmp.unlink()
             except OSError:
                 pass
+            offset = 0
+        if size is not None and offset == size and offset > 0:
+            # Предыдущая попытка успела скачать всё, но не проверила файл.
+            pass
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept-Encoding": "identity",
+            "Connection": "close",
+        }
+        if offset:
+            headers["Range"] = "bytes=%d-" % offset
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp, \
+                    open(tmp, "ab" if offset else "wb") as fh:
+                status = getattr(resp, "status", 200)
+                if offset and status != 206:
+                    # Сервер не поддержал докачку — начинаем файл заново.
+                    fh.seek(0)
+                    fh.truncate()
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+            if size is not None and tmp.stat().st_size != size:
+                if tmp.stat().st_size < size:
+                    raise LauncherError(
+                        "Файл скачан не полностью: %s (%d из %d байт)"
+                        % (dest.name, tmp.stat().st_size, size))
+                raise LauncherError(
+                    "Размер файла не совпал: %s (ожидалось %d, получено %d)"
+                    % (dest.name, size, tmp.stat().st_size))
+            if sha1:
+                h = hashlib.sha1()
+                with open(tmp, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                if h.hexdigest() != sha1:
+                    raise LauncherError(
+                        "Контрольная сумма не совпала: %s" % dest.name)
+            os.replace(str(tmp), str(dest))
+            return
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if isinstance(exc, LauncherError) and "сумма" in str(exc):
+                # Повреждённый .part нельзя докачивать — начинаем заново.
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            elif isinstance(exc, LauncherError) and "не полностью" not in str(exc):
+                # Несовпадение размера (файл больше ожидаемого) — заново.
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+            if not _retryable_error(exc) and not isinstance(exc, LauncherError):
+                break
+            if attempt == retries:
+                break
+            time.sleep(min(0.8 * attempt, 4.0))
+
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
+    hint = ""
+    text = str(last or "")
+    if isinstance(last, (urllib.error.URLError, OSError,
+                         http.client.HTTPException)) or "10054" in text:
+        hint = (" Соединение с сервером оборвалось. Проверьте интернет, "
+                "VPN/прокси и антивирус, затем попробуйте снова.")
+    raise LauncherError("Не удалось скачать %s:%s %s"
+                        % (dest.name, hint, last or "неизвестная ошибка"))
 
 
 def _file_ok(path: Path, size: Optional[int]) -> bool:
