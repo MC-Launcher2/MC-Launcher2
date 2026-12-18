@@ -48,7 +48,7 @@ else:
     APP_DIR = Path(__file__).resolve().parent
     RESOURCE_DIR = APP_DIR
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.2"
 
 
 def resource_path(name: str) -> Path:
