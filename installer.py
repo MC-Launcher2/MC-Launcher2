@@ -28,7 +28,7 @@ from pathlib import Path
 
 APP_NAME = "MC Launcher"
 APP_EXE_NAME = "MC Launcher.exe"
-APP_VERSION = "1.7.1"
+APP_VERSION = "1.7.2"
 PAYLOAD_NAME = "payload.zip"
 RELEASE_NAME = "release.json"
 LAUNCHER_FILES = (
