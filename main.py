@@ -27,6 +27,7 @@ import backups
 import core
 import crash
 import curseforge
+import ely_skin
 import game_settings
 import instances
 import integrity
@@ -38,6 +39,7 @@ import resourcepacks
 import shaders
 import ui
 import updater
+import worlds
 
 if getattr(sys, "frozen", False):
     # В собранном MC Launcher.exe конфиг лежит рядом с EXE, а ресурсы
@@ -48,7 +50,7 @@ else:
     APP_DIR = Path(__file__).resolve().parent
     RESOURCE_DIR = APP_DIR
 CONFIG_PATH = APP_DIR / "config.json"
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.8.0"
 
 
 def resource_path(name: str) -> Path:
@@ -105,6 +107,239 @@ def _enable_dpi_awareness() -> None:
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:  # noqa: BLE001
             pass
+
+
+class SkinChangeDialog(tk.Toplevel):
+    """Диалог загрузки нового скина на Ely.by. Пароль нигде не сохраняется."""
+
+    def __init__(self, master, default_login: str, submit, bg=None) -> None:
+        bg = ui.BG if bg is None else bg
+        super().__init__(master)
+        self._submit_cb = submit
+        self._bg = bg
+        self._busy = False
+        self._data = None
+        self._path = ""
+        self._preview = None
+        self.title("Сменить скин на Ely.by")
+        self.configure(bg=bg)
+        self.resizable(False, False)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        pad = tk.Frame(self, bg=bg, padx=26, pady=22)
+        pad.pack(fill="both", expand=True)
+        pad.columnconfigure(0, weight=1)
+
+        tk.Label(pad, text="ELY.BY", bg=bg, fg=ui.ACCENT,
+                 font=ui.font(8, "bold")).grid(row=0, column=0, sticky="w")
+        tk.Label(pad, text="Сменить скин", bg=bg, fg=ui.FG,
+                 font=ui.font(16, "bold")).grid(row=1, column=0, sticky="w",
+                                                pady=(2, 0))
+        tk.Label(pad, text="PNG 64×64 (подойдёт и старый 64×32), не больше "
+                           "192 КБ. Файл загрузится на Ely.by и сразу "
+                           "наденется на аккаунт.",
+                 bg=bg, fg=ui.MUTED, font=ui.font(9), justify="left",
+                 wraplength=368).grid(row=2, column=0, sticky="w",
+                                      pady=(3, 12))
+
+        self.login_var = tk.StringVar(value=default_login or "")
+        self.pass_var = tk.StringVar()
+        self.code_var = tk.StringVar()
+
+        tk.Label(pad, text="Логин или e-mail Ely.by", bg=bg, fg=ui.MUTED,
+                 font=ui.font(9)).grid(row=3, column=0, sticky="w")
+        self.login_entry = ttk.Entry(pad, textvariable=self.login_var,
+                                     font=ui.font(10))
+        self.login_entry.grid(row=4, column=0, sticky="ew", pady=(4, 10),
+                              ipady=3)
+
+        tk.Label(pad, text="Пароль Ely.by", bg=bg, fg=ui.MUTED,
+                 font=ui.font(9)).grid(row=5, column=0, sticky="w")
+        self.pass_entry = ttk.Entry(pad, textvariable=self.pass_var,
+                                    show="*", font=ui.font(10))
+        self.pass_entry.grid(row=6, column=0, sticky="ew", pady=(4, 10),
+                             ipady=3)
+
+        self.code_label = tk.Label(pad, text="Код 2FA (если включён)",
+                                   bg=bg, fg=ui.MUTED, font=ui.font(9))
+        self.code_entry = ttk.Entry(pad, textvariable=self.code_var,
+                                    font=ui.font(10))
+        self.code_label.grid(row=7, column=0, sticky="w")
+        self.code_entry.grid(row=8, column=0, sticky="ew", pady=(4, 10),
+                             ipady=3)
+        self.code_label.grid_remove()
+        self.code_entry.grid_remove()
+
+        file_row = tk.Frame(pad, bg=bg)
+        file_row.grid(row=9, column=0, sticky="ew", pady=(0, 10))
+        file_row.columnconfigure(1, weight=1)
+        self.preview = tk.Canvas(file_row, width=92, height=112,
+                                 bg=ui.CARD_SOFT, highlightthickness=1,
+                                 highlightbackground=ui.BORDER, bd=0)
+        self.preview.grid(row=0, column=0, rowspan=2, sticky="w")
+        self.preview.create_text(46, 56, text="PNG", fill=ui.MUTED,
+                                 font=ui.font(10, "bold"))
+        self.pick_btn = ui.RoundedButton(
+            file_row, text="Выбрать PNG…", height=36, width=160,
+            fill=ui.CARD_SOFT, hover=ui.CARD_HOVER, fg=ui.FG, bg=bg,
+            font_=ui.font(9, "bold"), command=self._pick_file)
+        self.pick_btn.grid(row=0, column=1, sticky="w", padx=(12, 0))
+        self.file_label = tk.Label(
+            file_row, text="Файл не выбран", bg=bg, fg=ui.MUTED,
+            font=ui.font(8), justify="left", anchor="w", wraplength=200)
+        self.file_label.grid(row=1, column=1, sticky="nw", padx=(12, 0),
+                             pady=(6, 0))
+
+        self.error_var = tk.StringVar(value="")
+        tk.Label(pad, textvariable=self.error_var, bg=bg, fg=ui.DANGER,
+                 font=ui.font(9), wraplength=368, justify="left").grid(
+            row=10, column=0, sticky="w", pady=(0, 6))
+        self.status_var = tk.StringVar(value="")
+        tk.Label(pad, textvariable=self.status_var, bg=bg, fg=ui.MUTED,
+                 font=ui.font(8), justify="left", wraplength=368).grid(
+            row=11, column=0, sticky="w", pady=(0, 8))
+
+        self.submit_btn = ui.RoundedButton(
+            pad, text="Загрузить и надеть", height=44, width=420,
+            fill=ui.ACCENT, hover=ui.ACCENT_HOVER, fg=ui.ON_ACCENT, bg=bg,
+            font_=ui.font(10, "bold"), command=self._submit)
+        self.submit_btn.grid(row=12, column=0, sticky="ew")
+
+        bottom = tk.Frame(pad, bg=bg)
+        bottom.grid(row=13, column=0, sticky="ew", pady=(10, 0))
+        bottom.columnconfigure(1, weight=1)
+        site = tk.Label(bottom, text="Открыть сайт Ely.by ↗", bg=bg,
+                        fg=ui.ACCENT, font=ui.font(8), cursor="hand2")
+        site.grid(row=0, column=0, sticky="w")
+        site.bind("<Button-1>",
+                  lambda _e: webbrowser.open(ely_skin.SKIN_PAGE))
+        cancel = tk.Label(bottom, text="Закрыть", bg=bg, fg=ui.MUTED,
+                          font=ui.font(8), cursor="hand2")
+        cancel.grid(row=0, column=2, sticky="e")
+        cancel.bind("<Button-1>", lambda _e: self.close())
+
+        for entry in (self.login_entry, self.pass_entry, self.code_entry):
+            entry.bind("<Return>", lambda _e: self._submit())
+        self.bind("<Escape>", lambda _e: self.close())
+        self.update_idletasks()
+        self.geometry("+%d+%d" % (
+            master.winfo_rootx() + max(0, (master.winfo_width() - 432) // 2),
+            master.winfo_rooty() + 90))
+        try:
+            self.login_entry.focus_set()
+        except tk.TclError:
+            pass
+
+    # --- выбор файла и превью ----------------------------------------------
+    def _pick_file(self) -> None:
+        if self._busy:
+            return
+        path = filedialog.askopenfilename(
+            parent=self, title="Выберите PNG-скин",
+            filetypes=[("Скин Minecraft (PNG)", "*.png"),
+                       ("Все файлы", "*.*")])
+        if not path:
+            return
+        try:
+            data, image = ely_skin.validate_skin_file(path)
+        except ely_skin.SkinError as exc:
+            self._data = None
+            self._path = ""
+            self.file_label.configure(text="Файл не подходит")
+            self._show_preview(None)
+            self.show_error(exc.message)
+            return
+        self._data = data
+        self._path = path
+        self.show_error("")
+        self.status_var.set("")
+        self.file_label.configure(
+            text="%s\n%.1f КБ • PNG готов к загрузке"
+                 % (Path(path).name, max(0.1, len(data) / 1024.0)))
+        self._show_preview(image)
+
+    def _show_preview(self, image) -> None:
+        self.preview.delete("all")
+        self._preview = None
+        if image is None:
+            self.preview.create_text(46, 56, text="PNG", fill=ui.MUTED,
+                                     font=ui.font(10, "bold"))
+            return
+        try:
+            from PIL import ImageTk
+            rendered = ely_skin.render_skin(image, slim=False, yaw=-30,
+                                            pitch=8, width=88, height=108,
+                                            supersample=2)
+            self._preview = ImageTk.PhotoImage(rendered)
+            self.preview.create_image(46, 56, image=self._preview)
+        except Exception:  # noqa: BLE001
+            self.preview.create_text(46, 56, text="PNG", fill=ui.MUTED,
+                                     font=ui.font(10, "bold"))
+
+    # --- отправка и состояние ----------------------------------------------
+    def _submit(self) -> None:
+        if self._busy:
+            return
+        login = self.login_var.get().strip()
+        password = self.pass_var.get()
+        totp = self.code_var.get().strip()
+        if not login or not password:
+            self.show_error("Введите логин и пароль Ely.by.")
+            return
+        if self._data is None:
+            self.show_error("Выберите PNG-файл скина кнопкой «Выбрать PNG…».")
+            return
+        self.show_error("")
+        self.status_var.set("Вхожу на Ely.by…")
+        self._submit_cb(login, password, totp, self._path, self._data)
+
+    def set_busy(self, busy: bool) -> None:
+        self._busy = bool(busy)
+        try:
+            self.submit_btn.set_enabled(not self._busy)
+            self.submit_btn.set_text("Загружаю…" if self._busy
+                                     else "Загрузить и надеть")
+            self.pick_btn.set_enabled(not self._busy)
+            state = "disabled" if self._busy else "normal"
+            for entry in (self.login_entry, self.pass_entry,
+                          self.code_entry):
+                entry.configure(state=state)
+        except tk.TclError:
+            pass
+
+    def set_status(self, text: str) -> None:
+        try:
+            self.status_var.set(text or "")
+        except tk.TclError:
+            pass
+
+    def show_error(self, text: str, needs_2fa: bool = False) -> None:
+        try:
+            self.error_var.set(text or "")
+            if needs_2fa:
+                self.code_label.grid()
+                self.code_entry.grid()
+                try:
+                    self.code_entry.focus_set()
+                except tk.TclError:
+                    pass
+        except tk.TclError:
+            pass
+
+    def close(self) -> None:
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+        master = self.master
+        if master is not None and getattr(master, "_skin_dialog", None) is self:
+            master._skin_dialog = None
+        if master is not None:
+            try:
+                master.after(80, lambda: ui.dark_titlebar(master))
+            except (tk.TclError, AttributeError):
+                pass
 
 
 class LauncherApp(tk.Tk):
@@ -213,6 +448,31 @@ class LauncherApp(tk.Tk):
         self._integrity_busy = False
         self._integrity_report = None
         self._mrpack_busy = False
+
+        # вкладка «Аккаунт»: скин Ely.by, 3D-превью и миры сборки
+        self._skin_tex_key = None
+        self._skin_image_key = None
+        self._skin_tex: dict = {}
+        self._skin_image = None
+        self._skin_slim = False
+        self._skin_error = ""
+        self._skin_seq = 0
+        self._skin_busy = False
+        self._skin_yaw = 28.0
+        self._skin_pitch = 10.0
+        self._skin_zoom = 1.0
+        self._skin_dragging = False
+        self._skin_drag = None
+        self._skin_photo = None
+        self._skin_render_after = None
+        self._skin_avatar_photos: dict = {}
+        self._skin_dialog = None
+        self._skin_change_busy = False
+        self._worlds: list = []
+        self._worlds_key = None
+        self._worlds_seq = 0
+        self._worlds_busy = False
+        self._world_icon_cache: dict = {}
 
         self._java_download = False
         self._java_prompted = ""
@@ -342,6 +602,7 @@ class LauncherApp(tk.Tk):
         self.screen_host.columnconfigure(0, weight=1)
 
         self.screens = {"home": self._build_home(),
+                        "account": self._build_account(),
                         "instances": self._build_instances(),
                         "ai": self._build_ai(),
                         "mods": self._build_mods(),
@@ -457,6 +718,7 @@ class LauncherApp(tk.Tk):
                                   pady=(6, 8))
 
         items = (("home", "▶", "Играть", "Играть"),
+                 ("account", "◉", "Аккаунт", "Аккаунт"),
                  ("instances", "▤", "Сборки", "Сборки"),
                  ("ai", "✧", "ИИ-сборка", "ИИ"),
                  ("mods", "▦", "Моды", "Моды"),
@@ -536,6 +798,7 @@ class LauncherApp(tk.Tk):
                 self.nav_compact_frame.grid()
                 self.settings_full.grid_remove()
                 self.settings_compact.grid()
+                self.sidebar_version.grid_remove()
             else:
                 self.brand_text.grid()
                 self.sidebar_brand.columnconfigure(0, weight=0)
@@ -544,6 +807,7 @@ class LauncherApp(tk.Tk):
                 self.nav_compact_frame.grid_remove()
                 self.settings_full.grid()
                 self.settings_compact.grid_remove()
+                self.sidebar_version.grid()
         except tk.TclError:
             pass
 
@@ -5685,7 +5949,8 @@ class LauncherApp(tk.Tk):
 
     def _show(self, name: str) -> None:
         self.current_screen = name
-        labels = {"home": "Играть", "instances": "Сборки", "ai": "ИИ-сборка",
+        labels = {"home": "Играть", "account": "Аккаунт",
+                  "instances": "Сборки", "ai": "ИИ-сборка",
                   "mods": "Моды", "shaders": "Шейдеры",
                   "tools": "Инструменты", "log": "Лог", "settings": "Настройки"}
         try:
@@ -5703,6 +5968,8 @@ class LauncherApp(tk.Tk):
             button.set_active(key == name)
         if name == "mods":
             self._on_mods_open()
+        elif name == "account":
+            self._on_account_open()
         elif name == "ai":
             self._on_ai_open()
         elif name == "shaders":
@@ -5979,10 +6246,7 @@ class LauncherApp(tk.Tk):
 
     # -------------------------------------------------------------- account --
     def _open_account_page(self) -> None:
-        if self.account is not None and self.account.is_microsoft:
-            webbrowser.open("https://account.microsoft.com/")
-        else:
-            webbrowser.open("https://account.ely.by")
+        self._show("account")
 
     def _account_card_click(self) -> None:
         """Без аккаунта — вход в лаунчере, с аккаунтом — личный кабинет."""
@@ -6039,6 +6303,10 @@ class LauncherApp(tk.Tk):
                 self.home_acc_btn.set_command(self._open_login)
                 self.home_acc_logout.pack_forget()
         self._update_chip()
+        self._update_account_page()
+        self._apply_skin_avatar()
+        if getattr(self, "current_screen", "") == "account":
+            self._on_account_open()
 
     def _open_login(self) -> None:
         if self.account is not None:
@@ -6160,6 +6428,787 @@ class LauncherApp(tk.Tk):
                 self.q.put(("account_lost", "%s: %s" % (provider, exc.message)))
             return
         self.q.put(("account", fresh))
+
+    # --------------------------------------------------------- account tab --
+    def _skin_identity(self) -> tuple:
+        """(ник, uuid, провайдер) текущего аккаунта или оффлайн-профиля."""
+        if self.account is not None:
+            return (str(self.account.name or ""),
+                    str(getattr(self.account, "uuid", "") or ""),
+                    "microsoft" if self.account.is_microsoft else "ely")
+        return (self.nick_var.get().strip() or "Player", "", "ely")
+
+    def _skin_identity_key(self) -> tuple:
+        nickname, uuid, provider = self._skin_identity()
+        return (nickname.lower(), uuid.lower(), provider)
+
+    def _saves_dir(self) -> Path:
+        return self._instance_dir() / "saves"
+
+    def _build_account(self) -> tk.Frame:
+        page = tk.Frame(self.screen_host, bg=ui.BG)
+        page.columnconfigure(0, weight=1)
+        page.rowconfigure(1, weight=1)
+
+        header = self._page_header(
+            page, "Аккаунт",
+            "Скин Ely.by, 3D-превью и миры активной сборки")
+        chip = tk.Frame(header, bg=ui.CARD, padx=12, pady=8)
+        chip.grid(row=0, column=1, sticky="e")
+        self.acc_page_chip = tk.Label(chip, text="", bg=ui.CARD, fg=ui.MUTED,
+                                      font=ui.font(9))
+        self.acc_page_chip.pack(anchor="e")
+
+        holder, inner, canvas = self._make_scroll(page)
+        holder.grid(row=1, column=0, sticky="nsew")
+        inner.columnconfigure(0, weight=1)
+        self._account_canvas = canvas
+
+        top = tk.Frame(inner, bg=ui.BG)
+        top.grid(row=0, column=0, sticky="ew", padx=26, pady=(0, 12))
+        top.columnconfigure(0, weight=1, uniform="acc")
+        top.columnconfigure(1, weight=1, uniform="acc")
+        top.rowconfigure(0, weight=1)
+
+        # --- карточка профиля ------------------------------------------------
+        profile = ui.Card(top, height=340, width=200, padding=18, bg=ui.BG)
+        profile.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.acc_profile_card = profile
+        body = profile.body
+        tk.Label(body, text="ELY.BY  •  ПРОФИЛЬ", bg=ui.CARD, fg=ui.MUTED,
+                 font=ui.font(7, "bold")).pack(anchor="w")
+        who = tk.Frame(body, bg=ui.CARD)
+        who.pack(fill="x", pady=(10, 0))
+        self.acc_page_avatar = ui.Avatar(who, letter="P", size=64,
+                                         bg=ui.CARD)
+        self.acc_page_avatar.pack(side="left")
+        names = tk.Frame(who, bg=ui.CARD)
+        names.pack(side="left", fill="x", expand=True, padx=(12, 0))
+        self.acc_page_name = tk.Label(names, text="Игрок", bg=ui.CARD,
+                                      fg=ui.FG, font=ui.font(13, "bold"),
+                                      anchor="w")
+        self.acc_page_name.pack(anchor="w")
+        self.acc_page_sub = tk.Label(names, text="", bg=ui.CARD, fg=ui.MUTED,
+                                     font=ui.font(8), anchor="w",
+                                     justify="left", wraplength=170)
+        self.acc_page_sub.pack(anchor="w", pady=(2, 0))
+        self.acc_page_uuid = tk.Label(body, text="", bg=ui.CARD, fg=ui.SUBTLE,
+                                      font=ui.font(8), anchor="w")
+        self.acc_page_uuid.pack(anchor="w", pady=(8, 0))
+
+        self.acc_page_skin_btn = ui.RoundedButton(
+            body, text="Сменить скин на Ely.by", height=40, width=200,
+            fill=ui.ACCENT, hover=ui.ACCENT_HOVER, fg=ui.ON_ACCENT,
+            bg=ui.CARD, font_=ui.font(9, "bold"),
+            command=self._open_skin_dialog)
+        self.acc_page_skin_btn.pack(fill="x", pady=(14, 0))
+        self.acc_page_login_btn = ui.RoundedButton(
+            body, text="Войти в Ely.by", height=36, width=200,
+            fill=ui.CARD_SOFT, hover=ui.CARD_HOVER, fg=ui.FG,
+            bg=ui.CARD, font_=ui.font(9, "bold"),
+            command=self._open_login)
+        self.acc_page_login_btn.pack(fill="x", pady=(8, 0))
+        links = tk.Frame(body, bg=ui.CARD)
+        links.pack(fill="x", pady=(8, 0))
+        links.columnconfigure(0, weight=1, uniform="acclink")
+        links.columnconfigure(1, weight=1, uniform="acclink")
+        self.acc_page_site_btn = ui.RoundedButton(
+            links, text="Открыть Ely.by", height=34, width=120,
+            fill=ui.CARD_SOFT, hover=ui.CARD_HOVER, fg=ui.FG,
+            bg=ui.CARD, font_=ui.font(8, "bold"),
+            command=lambda: webbrowser.open(ely_skin.SITE))
+        self.acc_page_site_btn.grid(row=0, column=0, sticky="ew")
+        self.acc_page_refresh_btn = ui.RoundedButton(
+            links, text="Обновить скин", height=34, width=120,
+            fill=ui.CARD_SOFT, hover=ui.CARD_HOVER, fg=ui.FG,
+            bg=ui.CARD, font_=ui.font(8, "bold"),
+            command=self._refresh_account_skin)
+        self.acc_page_refresh_btn.grid(row=0, column=1, sticky="ew",
+                                       padx=(6, 0))
+        self.acc_page_hint = tk.Label(
+            body, text="", bg=ui.CARD, fg=ui.MUTED, font=ui.font(8),
+            anchor="w", justify="left", wraplength=260)
+        self.acc_page_hint.pack(fill="x", pady=(10, 0))
+
+        # --- 3D-превью скина -------------------------------------------------
+        preview = ui.Card(top, height=340, width=200, padding=18, bg=ui.BG)
+        preview.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self.acc_preview_card = preview
+        body = preview.body
+        head = tk.Frame(body, bg=ui.CARD)
+        head.pack(fill="x")
+        tk.Label(head, text="СКИН  •  3D-ПРЕВЬЮ", bg=ui.CARD, fg=ui.MUTED,
+                 font=ui.font(7, "bold")).pack(side="left")
+        self.acc_page_model = tk.Label(head, text="", bg=ui.CARD,
+                                       fg=ui.ACCENT, font=ui.font(8, "bold"))
+        self.acc_page_model.pack(side="right")
+        self.acc_skin_canvas = tk.Canvas(
+            body, bg=ui.CARD_SOFT, highlightthickness=0, bd=0,
+            height=248, cursor="fleur")
+        self.acc_skin_canvas.pack(fill="both", expand=True, pady=(10, 6))
+        self.acc_skin_canvas.bind("<ButtonPress-1>", self._on_skin_press)
+        self.acc_skin_canvas.bind("<B1-Motion>", self._on_skin_drag)
+        self.acc_skin_canvas.bind("<ButtonRelease-1>", self._on_skin_release)
+        self.acc_skin_canvas.bind("<MouseWheel>", self._on_skin_wheel)
+        self.acc_skin_canvas.bind(
+            "<Configure>", lambda _e: self._schedule_account_skin_render())
+        tk.Label(body, text="Потяните мышью — поворот  •  колесо — масштаб",
+                 bg=ui.CARD, fg=ui.SUBTLE, font=ui.font(8),
+                 anchor="center").pack(fill="x")
+
+        # обе карточки одной высоты — по более высокой из них
+        self._fit_account_cards()
+
+        # --- миры сборки -----------------------------------------------------
+        worlds_card = ui.Card(inner, height=150, width=200, padding=18,
+                              bg=ui.BG)
+        worlds_card.grid(row=1, column=0, sticky="ew", padx=26, pady=(0, 18))
+        self.acc_worlds_card = worlds_card
+        body = worlds_card.body
+        body.columnconfigure(0, weight=1)
+        head = tk.Frame(body, bg=ui.CARD)
+        head.grid(row=0, column=0, sticky="ew")
+        head.columnconfigure(0, weight=1)
+        self.acc_worlds_title = tk.Label(head, text="МИРЫ", bg=ui.CARD,
+                                         fg=ui.FG, font=ui.font(10, "bold"),
+                                         anchor="w")
+        self.acc_worlds_title.grid(row=0, column=0, sticky="w")
+        self.acc_worlds_sub = tk.Label(head, text="", bg=ui.CARD, fg=ui.MUTED,
+                                       font=ui.font(8), anchor="w",
+                                       justify="left", wraplength=360)
+        self.acc_worlds_sub.grid(row=1, column=0, sticky="w", pady=(2, 0))
+        buttons = tk.Frame(head, bg=ui.CARD)
+        buttons.grid(row=0, column=1, rowspan=2, sticky="e")
+        self.acc_worlds_refresh = ui.RoundedButton(
+            buttons, text="Обновить", height=34, width=104,
+            fill=ui.CARD_SOFT, hover=ui.CARD_HOVER, fg=ui.FG, bg=ui.CARD,
+            font_=ui.font(8, "bold"), command=self._reload_account_worlds)
+        self.acc_worlds_refresh.pack(side="left", padx=(0, 6))
+        self.acc_worlds_folder = ui.RoundedButton(
+            buttons, text="Открыть папку", height=34, width=132,
+            fill=ui.CARD_SOFT, hover=ui.CARD_HOVER, fg=ui.FG, bg=ui.CARD,
+            font_=ui.font(8, "bold"), command=self._open_saves_folder)
+        self.acc_worlds_folder.pack(side="left")
+        self.acc_worlds_list = tk.Frame(body, bg=ui.CARD)
+        self.acc_worlds_list.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        self.acc_worlds_list.columnconfigure(0, weight=1)
+        self._render_account_worlds()
+        return page
+
+    # --- вкладка «Аккаунт»: обновление интерфейса --------------------------
+    def _on_account_open(self) -> None:
+        self._update_account_page()
+        self._apply_skin_avatar()
+        self._ensure_account_skin()
+        if self.current_screen == "account":
+            self._render_account_skin()
+        self._reload_account_worlds()
+
+    def _update_account_page(self) -> None:
+        if getattr(self, "acc_page_name", None) is None:
+            return
+        try:
+            if not self.acc_page_name.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        account = self.account
+        nickname, _uuid, _provider = self._skin_identity()
+        try:
+            if account is not None:
+                self.acc_page_name.configure(text=account.name)
+                provider = self._provider_name(account)
+                self.acc_page_sub.configure(
+                    text="%s  •  вход выполнен" % provider, fg=ui.ACCENT)
+                self.acc_page_uuid.configure(
+                    text=("UUID: " + ely_skin.short_uuid(account.uuid))
+                    if account.uuid else "")
+                self.acc_page_login_btn.set_text("Выйти из аккаунта")
+                self.acc_page_login_btn.set_command(self._logout)
+                if account.is_microsoft:
+                    self.acc_page_hint.configure(
+                        text="Аккаунт Microsoft: скин и плащ выдаёт Mojang. "
+                             "Сменить скин через Ely.by можно, указав логин "
+                             "и пароль Ely.by в диалоге.")
+                    self.acc_page_site_btn.set_text("Открыть Microsoft")
+                    self.acc_page_site_btn.set_command(
+                        lambda: webbrowser.open(
+                            "https://account.microsoft.com/"))
+                else:
+                    self.acc_page_hint.configure(
+                        text="Скин берётся с Ely.by по нику. Для смены "
+                             "укажите логин и пароль Ely.by в диалоге — "
+                             "пароль не сохраняется.")
+                    self.acc_page_site_btn.set_text("Открыть Ely.by")
+                    self.acc_page_site_btn.set_command(
+                        lambda: webbrowser.open(ely_skin.SITE))
+            else:
+                self.acc_page_name.configure(text=nickname)
+                self.acc_page_sub.configure(
+                    text="Оффлайн-профиль  •  скин берётся с Ely.by по нику",
+                    fg=ui.MUTED)
+                self.acc_page_uuid.configure(text="")
+                self.acc_page_login_btn.set_text("Войти в Ely.by")
+                self.acc_page_login_btn.set_command(self._open_login)
+                self.acc_page_hint.configure(
+                    text="Вход нужен для управления аккаунтом Ely.by. Скин "
+                         "по нику показывается и без входа.")
+                self.acc_page_site_btn.set_text("Открыть Ely.by")
+                self.acc_page_site_btn.set_command(
+                    lambda: webbrowser.open(ely_skin.SITE))
+        except tk.TclError:
+            return
+        self._update_account_skin_labels()
+        self._fit_account_cards()
+
+    def _fit_account_cards(self) -> None:
+        """Выравнивает высоту карточек профиля и 3D-превью под содержимое."""
+        cards = [card for card in
+                 (getattr(self, "acc_profile_card", None),
+                  getattr(self, "acc_preview_card", None))
+                 if card is not None]
+        if not cards:
+            return
+        try:
+            for card in cards:
+                card.fit_height()
+            shared = max(card.winfo_reqheight() for card in cards)
+            for card in cards:
+                card.configure(height=shared)
+        except tk.TclError:
+            pass
+
+    def _update_account_skin_labels(self) -> None:
+        label = getattr(self, "acc_page_model", None)
+        if label is None:
+            return
+        try:
+            if self._skin_image is not None \
+                    and self._skin_image_key == self._skin_identity_key():
+                text = ("Тонкая модель (slim)" if self._skin_slim
+                        else "Классическая модель")
+                if (self._skin_tex or {}).get("cape_url"):
+                    text += "  •  плащ"
+            else:
+                text = ""
+            label.configure(text=text)
+            nickname, _uuid, provider = self._skin_identity()
+            prov = "Microsoft" if provider == "microsoft" else "Ely.by"
+            self.acc_page_chip.configure(
+                text="%s  •  скин %s" % (nickname, prov))
+        except tk.TclError:
+            pass
+
+    # --- вкладка «Аккаунт»: загрузка текстур скина -------------------------
+    def _ensure_account_skin(self, force: bool = False) -> None:
+        if not hasattr(self, "q"):
+            return
+        nickname, uuid, provider = self._skin_identity()
+        key = self._skin_identity_key()
+        if not force and key == self._skin_tex_key:
+            return
+        self._skin_tex_key = key
+        self._skin_seq += 1
+        seq = self._skin_seq
+        self._skin_busy = True
+        if self._skin_image_key != key:
+            # Другая личность — прежний скин не показываем
+            self._skin_image = None
+            self._skin_image_key = None
+            self._skin_error = ""
+            self._skin_slim = False
+            self._skin_tex = {}
+            self._reset_skin_avatars()
+        self._update_account_skin_labels()
+        if not force:
+            self._set_status("Загружаю скин с Ely.by…")
+            self._log("Скин: загружаю текстуру для %s (%s)"
+                      % (nickname, "Microsoft" if provider == "microsoft"
+                         else "Ely.by"))
+        if self.current_screen == "account":
+            self._render_account_skin()
+
+        def work() -> None:
+            try:
+                tex = ely_skin.fetch_textures(
+                    nickname=nickname, uuid=uuid, provider=provider,
+                    cache_bust=force, timeout=15)
+            except ely_skin.SkinError as exc:
+                self.q.put(("skin_loaded", (seq, key, {}, None, exc.message)))
+                return
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("skin_loaded",
+                            (seq, key, {}, None, "ошибка: %s" % exc)))
+                return
+            tex = tex if isinstance(tex, dict) else {}
+            url = str(tex.get("skin_url") or "")
+            image = None
+            error = ""
+            if url:
+                try:
+                    image = ely_skin.download_skin(url, timeout=15)
+                except ely_skin.SkinError as exc:
+                    error = exc.message
+                except Exception as exc:  # noqa: BLE001
+                    error = "ошибка загрузки: %s" % exc
+            else:
+                error = "скин не найден на Ely.by"
+            self.q.put(("skin_loaded", (seq, key, tex, image, error)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _refresh_account_skin(self) -> None:
+        self._skin_tex_key = None
+        self._set_status("Обновляю скин с Ely.by…")
+        self._ensure_account_skin(force=True)
+        self._reload_account_worlds()
+
+    def _on_skin_loaded(self, seq, key, tex, image, error) -> None:
+        if seq != self._skin_seq:
+            return
+        self._skin_busy = False
+        if key != self._skin_identity_key():
+            return
+        tex = tex if isinstance(tex, dict) else {}
+        if tex:
+            self._skin_tex = tex
+            self._skin_slim = (str(tex.get("model") or "").lower() == "slim")
+        if image is not None:
+            self._skin_image = image
+            self._skin_image_key = key
+            self._skin_error = ""
+            self._apply_skin_avatar()
+            self._set_status("Скин загружен с Ely.by", ui.SUCCESS)
+        else:
+            if self._skin_image_key != key:
+                self._skin_image = None
+                self._skin_slim = False
+            if self._skin_image is None:
+                self._skin_error = error or "скин не найден"
+                self._set_status("Скин не найден на Ely.by: %s"
+                                 % self._skin_error, ui.MUTED)
+            else:
+                self._set_status("Не удалось обновить скин: %s"
+                                 % (error or "нет связи"), ui.MUTED)
+        self._update_account_skin_labels()
+        if self.current_screen == "account":
+            self._render_account_skin()
+
+    def _render_account_skin(self) -> None:
+        after_id = getattr(self, "_skin_render_after", None)
+        self._skin_render_after = None
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        canvas = getattr(self, "acc_skin_canvas", None)
+        if canvas is None:
+            return
+        try:
+            if not canvas.winfo_exists():
+                return
+            width = int(canvas.winfo_width())
+            height = int(canvas.winfo_height())
+        except tk.TclError:
+            return
+        if width <= 16 or height <= 16:
+            return  # ещё не разложено — перерисуем по <Configure>
+        canvas.delete("all")
+        image = self._skin_image
+        if image is None:
+            key = self._skin_identity_key()
+            if self._skin_busy:
+                text = "Загружаю скин с Ely.by…"
+            elif self._skin_error and self._skin_tex_key == key:
+                text = ("Скин недоступен\n%s\n\nПроверьте ник или нажмите "
+                        "«Обновить скин»" % self._skin_error)
+            else:
+                text = ("Скин пока не загружен\nНажмите «Обновить скин»")
+            canvas.create_text(width / 2, height / 2, text=text,
+                               fill=ui.MUTED, font=ui.font(9),
+                               justify="center", width=max(120, width - 36))
+            return
+        try:
+            from PIL import ImageTk
+            rendered = ely_skin.render_skin(
+                image, slim=bool(self._skin_slim), yaw=self._skin_yaw,
+                pitch=self._skin_pitch, width=width, height=height,
+                zoom=self._skin_zoom,
+                supersample=2 if self._skin_dragging else 3)
+            self._skin_photo = ImageTk.PhotoImage(rendered)
+        except Exception as exc:  # noqa: BLE001
+            canvas.create_text(width / 2, height / 2,
+                               text="Не удалось показать скин:\n%s" % exc,
+                               fill=ui.DANGER, font=ui.font(9),
+                               justify="center", width=max(120, width - 36))
+            return
+        canvas.create_image(width / 2, height / 2, image=self._skin_photo,
+                            anchor="center")
+
+    def _schedule_account_skin_render(self) -> None:
+        after_id = getattr(self, "_skin_render_after", None)
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        try:
+            self._skin_render_after = self.after(25, self._render_account_skin)
+        except tk.TclError:
+            self._skin_render_after = None
+
+    def _on_skin_press(self, event) -> None:
+        self._skin_drag = (event.x, event.y, self._skin_yaw,
+                           self._skin_pitch)
+        self._skin_dragging = True
+
+    def _on_skin_drag(self, event) -> None:
+        drag = self._skin_drag
+        if drag is None:
+            return
+        x0, y0, yaw0, pitch0 = drag
+        self._skin_yaw = (yaw0 + (event.x - x0) * 0.8) % 360.0
+        self._skin_pitch = max(-75.0, min(75.0,
+                                          pitch0 + (event.y - y0) * 0.5))
+        self._render_account_skin()
+
+    def _on_skin_release(self, _event=None) -> None:
+        self._skin_drag = None
+        if self._skin_dragging:
+            self._skin_dragging = False
+            self._render_account_skin()
+
+    def _on_skin_wheel(self, event) -> None:
+        step = 0.08 if getattr(event, "delta", 0) > 0 else -0.08
+        self._skin_zoom = max(0.65, min(1.8, self._skin_zoom + step))
+        self._render_account_skin()
+
+    # --- вкладка «Аккаунт»: аватар из скина --------------------------------
+    def _reset_skin_avatars(self) -> None:
+        for name in ("avatar", "home_acc_avatar", "acc_page_avatar",
+                     "acc_avatar"):
+            avatar = getattr(self, name, None)
+            if avatar is not None:
+                try:
+                    avatar.clear_image()
+                except tk.TclError:
+                    pass
+
+    def _apply_skin_avatar(self) -> None:
+        image = self._skin_image
+        if image is None or self._skin_image_key != self._skin_identity_key():
+            return
+        cache_key = self._skin_image_key
+        for name in ("avatar", "home_acc_avatar", "acc_page_avatar",
+                     "acc_avatar"):
+            avatar = getattr(self, name, None)
+            if avatar is None:
+                continue
+            size = int(getattr(avatar, "_size", 84) or 84)
+            photo = self._skin_avatar_photos.get((cache_key, size))
+            if photo is None:
+                try:
+                    from PIL import ImageTk
+                    photo = ImageTk.PhotoImage(
+                        ely_skin.face_avatar(image, size))
+                except Exception:  # noqa: BLE001
+                    continue
+                self._skin_avatar_photos[(cache_key, size)] = photo
+            try:
+                avatar.set_image(photo)
+            except tk.TclError:
+                pass
+
+    # --- вкладка «Аккаунт»: смена скина ------------------------------------
+    def _open_skin_dialog(self) -> None:
+        dialog = self._skin_dialog
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.lift()
+                    dialog.focus_set()
+                    return
+            except tk.TclError:
+                pass
+        if self.account is not None and not self.account.is_microsoft:
+            default_login = self.account.name
+        else:
+            default_login = self.nick_var.get().strip() or ""
+        self._skin_dialog = SkinChangeDialog(
+            self, default_login=default_login,
+            submit=self._submit_skin_change)
+
+    def _submit_skin_change(self, login: str, password: str, totp: str,
+                            path: str, data: bytes) -> None:
+        if self._skin_change_busy:
+            return
+        self._skin_change_busy = True
+        dialog = self._skin_dialog
+        if dialog is not None:
+            try:
+                dialog.set_busy(True)
+            except tk.TclError:
+                pass
+
+        def work() -> None:
+            def log(text: str) -> None:
+                self.q.put(("skin_change_status", text))
+            try:
+                result = ely_skin.change_skin(
+                    login, password, data, totp=totp, timeout=30, log=log)
+                self.q.put(("skin_changed", (result, path)))
+            except ely_skin.SkinError as exc:
+                self.q.put(("skin_change_error", exc))
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("skin_change_error",
+                            ely_skin.SkinError("Непредвиденная ошибка: %s"
+                                               % exc)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_skin_changed(self, result: dict, path: str) -> None:
+        self._skin_change_busy = False
+        dialog = self._skin_dialog
+        self._skin_dialog = None
+        if dialog is not None:
+            try:
+                dialog.close()
+            except tk.TclError:
+                pass
+        nickname = ""
+        if isinstance(result, dict):
+            nickname = str(result.get("nickname") or "")
+        skin_id = result.get("skin_id") if isinstance(result, dict) else ""
+        self._log("Скин загружен на Ely.by и надет (ID %s)%s"
+                  % (skin_id, (" — аккаунт " + nickname) if nickname else ""))
+        self._set_status("Скин обновлён на Ely.by", ui.SUCCESS)
+        self._skin_tex_key = None
+        self._ensure_account_skin(force=True)
+        messagebox.showinfo(
+            "Ely.by",
+            "Скин загружен и надет на аккаунт%s.\nОн появится в игре после "
+            "перезапуска или смены мира."
+            % ((" " + nickname) if nickname else ""), parent=self)
+
+    def _on_skin_change_error(self, error) -> None:
+        self._skin_change_busy = False
+        dialog = self._skin_dialog
+        if dialog is not None:
+            try:
+                if dialog.winfo_exists():
+                    dialog.set_busy(False)
+                    dialog.show_error(error.message,
+                                      needs_2fa=bool(error.needs_2fa))
+            except tk.TclError:
+                pass
+        self._set_status("Скин не изменён: %s" % error.message, ui.DANGER)
+        self._log("Ely.by: не удалось сменить скин — %s" % error.message)
+
+    # --- вкладка «Аккаунт»: миры -------------------------------------------
+    def _open_folder(self, path: Path) -> None:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if hasattr(os, "startfile"):
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            else:
+                webbrowser.open(path.as_uri())
+        except OSError as exc:
+            self._set_status("Не удалось открыть папку: %s" % exc, ui.DANGER)
+
+    def _open_saves_folder(self) -> None:
+        self._open_folder(self._saves_dir())
+
+    def _open_world_folder(self, world: dict) -> None:
+        folder = Path(str(world.get("path") or ""))
+        if not folder.is_dir():
+            folder = self._saves_dir() / str(world.get("folder") or "")
+        if not folder.is_dir():
+            self._set_status("Папка мира не найдена — обновите список",
+                             ui.DANGER)
+            return
+        self._open_folder(folder)
+
+    def _world_icon(self, world: dict, size: int):
+        icon_path = str(world.get("icon") or "")
+        if not icon_path:
+            return None
+        try:
+            mtime = os.path.getmtime(icon_path)
+        except OSError:
+            return None
+        cache_key = (icon_path, round(mtime, 1), size)
+        if cache_key in self._world_icon_cache:
+            return self._world_icon_cache[cache_key]
+        try:
+            from PIL import Image, ImageDraw, ImageTk
+            image = Image.open(icon_path).convert("RGBA")
+            side = size * 2
+            image = image.resize((side, side), Image.LANCZOS)
+            mask = Image.new("L", (side, side), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                (0, 0, side - 1, side - 1), radius=max(4, side // 6),
+                fill=255)
+            rounded = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+            rounded.paste(image, (0, 0), mask)
+            photo = ImageTk.PhotoImage(
+                rounded.resize((size, size), Image.LANCZOS))
+        except Exception:  # noqa: BLE001
+            photo = None
+        self._world_icon_cache[cache_key] = photo
+        return photo
+
+    @staticmethod
+    def _world_subtitle(world: dict) -> str:
+        if world.get("error") and not world.get("version"):
+            return "Повреждён или неполный: %s" % world.get("error")
+        parts = []
+        version = str(world.get("version") or "")
+        if version:
+            parts.append("Minecraft " + version)
+        if world.get("hardcore"):
+            parts.append("Хардкор")
+        else:
+            mode = worlds.game_mode_label(world.get("game_type"))
+            if mode:
+                parts.append(mode)
+        if world.get("cheats"):
+            parts.append("читы")
+        mtime = float(world.get("mtime") or 0)
+        if mtime > 0:
+            parts.append(time.strftime("%d.%m.%Y %H:%M",
+                                       time.localtime(mtime)))
+        if not parts:
+            parts.append("level.dat не прочитан")
+        return "  •  ".join(parts)
+
+    def _reload_account_worlds(self) -> None:
+        if getattr(self, "acc_worlds_list", None) is None:
+            return
+        directory = self._instance_dir()
+        instance = self._active_instance()
+        key = (str(directory), str((instance or {}).get("id") or ""))
+        self._worlds_seq += 1
+        seq = self._worlds_seq
+        self._worlds_key = key
+        self._worlds_busy = True
+        try:
+            if self.acc_worlds_sub.winfo_exists():
+                self.acc_worlds_sub.configure(text="Сканирую папку saves…")
+        except tk.TclError:
+            pass
+
+        def work() -> None:
+            try:
+                items = worlds.list_saves(directory)
+            except Exception as exc:  # noqa: BLE001
+                self.q.put(("worlds_error", (seq, key, str(exc))))
+                return
+            self.q.put(("worlds", (seq, key, items)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_worlds_loaded(self, seq, key, items) -> None:
+        if seq != self._worlds_seq:
+            return
+        self._worlds_busy = False
+        self._worlds = list(items or [])
+        self._worlds_key = key
+        self._render_account_worlds()
+
+    def _render_account_worlds(self) -> None:
+        container = getattr(self, "acc_worlds_list", None)
+        if container is None:
+            return
+        try:
+            if not container.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        for child in container.winfo_children():
+            child.destroy()
+        instance = self._active_instance()
+        instance_name = str((instance or {}).get("name") or "сборка")
+        directory = self._saves_dir()
+        world_list = self._worlds
+        try:
+            self.acc_worlds_title.configure(
+                text="МИРЫ  •  %s" % instance_name)
+            if self._worlds_busy:
+                subtitle = "Сканирую папку saves…"
+            elif not directory.is_dir():
+                subtitle = "Папка saves ещё не создана в этой сборке"
+            elif not world_list:
+                subtitle = "В папке saves пока нет миров"
+            else:
+                subtitle = ("Сохранений: %d  •  %s"
+                            % (len(world_list), directory))
+            self.acc_worlds_sub.configure(text=subtitle)
+        except tk.TclError:
+            pass
+        if not world_list:
+            empty = tk.Frame(container, bg=ui.CARD_SOFT, padx=14, pady=14)
+            empty.grid(row=0, column=0, sticky="ew")
+            if directory.is_dir():
+                message = ("В папке saves нет миров. Запустите игру и "
+                           "создайте мир — он появится в этом списке.")
+            else:
+                message = ("Сборка ещё не запускалась: папки saves нет. "
+                           "Создайте мир в игре, и он появится здесь.")
+            tk.Label(empty, text=message, bg=ui.CARD_SOFT, fg=ui.MUTED,
+                     font=ui.font(9), anchor="w", justify="left",
+                     wraplength=560).pack(fill="x")
+        else:
+            for index, world in enumerate(world_list):
+                self._build_world_row(container, world, index)
+        card = getattr(self, "acc_worlds_card", None)
+        if card is not None:
+            try:
+                card.fit_height()
+            except tk.TclError:
+                pass
+        canvas = getattr(self, "_account_canvas", None)
+        if canvas is not None:
+            try:
+                self._bind_wheel_tree(container, canvas)
+            except tk.TclError:
+                pass
+
+    def _build_world_row(self, container, world: dict, index: int) -> None:
+        row = tk.Frame(container, bg=ui.CARD_SOFT, padx=12, pady=10,
+                       cursor="hand2")
+        row.grid(row=index, column=0, sticky="ew",
+                 pady=(0 if index == 0 else 6, 0))
+        row.columnconfigure(1, weight=1)
+        icon = self._world_icon(world, 44)
+        if icon is not None:
+            glyph = tk.Label(row, image=icon, bg=ui.CARD_SOFT, bd=0)
+            glyph.image = icon
+        else:
+            glyph = tk.Label(row, text="▦", bg=ui.CARD_SOFT, fg=ui.MUTED,
+                             font=ui.font(16), width=3)
+        glyph.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 12))
+        name = str(world.get("name") or world.get("folder") or "Мир")
+        title = tk.Label(row, text=name, bg=ui.CARD_SOFT, fg=ui.FG,
+                         font=ui.font(10, "bold"), anchor="w", justify="left")
+        title.grid(row=0, column=1, sticky="w")
+        subtitle = tk.Label(row, text=self._world_subtitle(world),
+                            bg=ui.CARD_SOFT, fg=ui.MUTED, font=ui.font(8),
+                            anchor="w", justify="left")
+        subtitle.grid(row=1, column=1, sticky="w", pady=(2, 0))
+        open_btn = ui.RoundedButton(
+            row, text="Открыть", height=32, width=92,
+            fill=ui.CARD, hover=ui.CARD_HOVER, fg=ui.FG, bg=ui.CARD_SOFT,
+            font_=ui.font(8, "bold"),
+            command=lambda w=dict(world): self._open_world_folder(w))
+        open_btn.grid(row=0, column=2, rowspan=2, sticky="e", padx=(10, 0))
+        for widget in (row, glyph, title, subtitle):
+            widget.bind("<Button-1>",
+                        lambda _e, w=dict(world): self._open_world_folder(w))
+            try:
+                widget.configure(cursor="hand2")
+            except tk.TclError:
+                pass
 
     # ------------------------------------------------------------- versions --
     def _on_loader_change(self) -> None:
@@ -6738,6 +7787,29 @@ class LauncherApp(tk.Tk):
                         dialog.show_error(error.message)
                 except tk.TclError:
                     pass
+        elif kind == "skin_loaded":
+            self._on_skin_loaded(*msg[1])
+        elif kind == "skin_change_status":
+            dialog = self._skin_dialog
+            if dialog is not None:
+                try:
+                    if dialog.winfo_exists():
+                        dialog.set_status(str(msg[1]))
+                except tk.TclError:
+                    pass
+        elif kind == "skin_changed":
+            self._on_skin_changed(*msg[1])
+        elif kind == "skin_change_error":
+            self._on_skin_change_error(msg[1])
+        elif kind == "worlds":
+            self._on_worlds_loaded(*msg[1])
+        elif kind == "worlds_error":
+            seq, _key, error = msg[1]
+            if seq == self._worlds_seq:
+                self._worlds_busy = False
+                self._worlds = []
+                self._render_account_worlds()
+                self._log("Миры: не удалось прочитать список: %s" % error)
         elif kind == "account":
             account = msg[1]
             if account is not None and self.account is not None:
