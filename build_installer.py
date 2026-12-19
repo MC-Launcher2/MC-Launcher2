@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
-VERSION = "1.7.2"
+VERSION = "1.8.0"
 APP_EXE_NAME = "MC Launcher.exe"
 
 # Файлы, которые попадают в установленную версию и в релизный ZIP.
@@ -33,7 +33,7 @@ FILES = (
     "ai_builder.py",
     "shaders.py", "resourcepacks.py", "optimization.py", "mrpack.py",
     "backups.py", "integrity.py", "java_runtime.py", "crash.py", "instances.py",
-    "game_settings.py", "updater.py",
+    "game_settings.py", "updater.py", "ely_skin.py", "worlds.py",
     "icon.ico", "icon_64.png", "README.md",
 )
 
