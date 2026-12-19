@@ -28,14 +28,15 @@ from pathlib import Path
 
 APP_NAME = "MC Launcher"
 APP_EXE_NAME = "MC Launcher.exe"
-APP_VERSION = "1.7.2"
+APP_VERSION = "1.8.0"
 PAYLOAD_NAME = "payload.zip"
 RELEASE_NAME = "release.json"
 LAUNCHER_FILES = (
     "main.py", "ui.py", "core.py", "auth.py", "modrinth.py", "curseforge.py",
     "ai_builder.py", "shaders.py", "resourcepacks.py", "optimization.py",
     "mrpack.py", "backups.py", "integrity.py", "java_runtime.py", "crash.py",
-    "instances.py", "game_settings.py", "updater.py",
+    "instances.py", "game_settings.py", "updater.py", "ely_skin.py",
+    "worlds.py",
     "icon.ico", "icon_64.png", "README.md",
 )
 PYTHON_VERSION = "3.11.9"
