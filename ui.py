@@ -630,7 +630,7 @@ class RailButton(tk.Canvas):
     def __init__(self, master, glyph, label, command=None, bg=None,
                  active=False):
         bg = SIDEBAR if bg is None else bg
-        super().__init__(master, width=64, height=62, bg=bg,
+        super().__init__(master, width=64, height=54, bg=bg,
                          highlightthickness=0, bd=0, cursor="hand2")
         self._glyph = glyph
         self._label = label
@@ -645,10 +645,10 @@ class RailButton(tk.Canvas):
     def _draw(self):
         self.delete("all")
         width = self.winfo_width() or 64
-        height = self.winfo_height() or 62
+        height = self.winfo_height() or 54
         cx = width / 2
-        radius = 19
-        cy = 21
+        radius = 17
+        cy = 19
         if self._active:
             self.create_oval(cx - radius, cy - radius, cx + radius,
                              cy + radius, fill=ACCENT, outline="")
@@ -660,12 +660,12 @@ class RailButton(tk.Canvas):
             glyph_fill, label_fill, weight = MUTED, SUBTLE, "normal"
         if self._glyph == "▶":
             # у символа «▶» визуальный центр ниже — рисуем треугольник сами
-            self.create_polygon(cx - 5, cy - 8, cx - 5, cy + 8, cx + 8, cy,
+            self.create_polygon(cx - 4, cy - 7, cx - 4, cy + 7, cx + 7, cy,
                                 fill=glyph_fill, outline="")
         else:
             self.create_text(cx, cy, text=self._glyph, fill=glyph_fill,
-                             font=icon_font(16))
-        self.create_text(cx, height - 11, text=self._label,
+                             font=icon_font(15))
+        self.create_text(cx, height - 10, text=self._label,
                          fill=label_fill, font=font(7, weight))
 
     def _click(self, _event=None):
@@ -902,16 +902,31 @@ class Avatar(tk.Canvas):
         self._letter = letter
         self._fill = fill
         self._photo = None
+        self._image = None
         self.bind("<Configure>", lambda _e: self._draw())
 
     def set_letter(self, letter: str) -> None:
         self._letter = letter
+        self._image = None
+        self._draw()
+
+    def set_image(self, photo) -> None:
+        """Показывает готовую картинку (например, лицо скина) вместо буквы."""
+        self._image = photo
+        self._draw()
+
+    def clear_image(self) -> None:
+        self._image = None
         self._draw()
 
     def _draw(self):
         self.delete("all")
         size = self._size
         letter = (self._letter or "?").upper()[:1]
+        if self._image is not None:
+            self._photo = self._image
+            self.create_image(0, 0, image=self._photo, anchor="nw")
+            return
         try:
             photo = _avatar_photo(size, self._fill, letter)
         except Exception:  # noqa: BLE001 — Pillow не обязателен
